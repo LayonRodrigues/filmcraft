@@ -392,6 +392,7 @@ impl Project {
             multicam: None,
             merged: None,
             split: SplitMarks::default(),
+            main_track_mode: false,
         };
         for i in 0..v {
             let id = TrackId(self.alloc_id());

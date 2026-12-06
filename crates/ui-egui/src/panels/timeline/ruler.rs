@@ -262,6 +262,15 @@ fn timeline_settings(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
         let _ = app.session.execute("sequence.showDuplicateFrameMarkers", json!({"on": df}));
     }
     ui.separator();
+    let mut mt = app.session.active_sequence().is_some_and(|q| q.main_track_mode);
+    let c = ui.checkbox(&mut mt, tl!("Main Track Mode")).on_hover_text(tl!("V1 closes up around every edit, and clips on other tracks follow the V1 clip under them"));
+    app.auto.add("timeline.settings.mainTrackMode", c.rect, "Main Track Mode");
+    if c.changed()
+        && let Err(e) = app.session.execute("sequence.mainTrackMode", json!({"on": mt}))
+    {
+        app.ui.status = e.to_string();
+    }
+    ui.separator();
     if ui.button(tl!("Expand All Tracks")).clicked() {
         app.ui.timeline.video_track_h = 64.0;
         app.ui.timeline.audio_track_h = 64.0;

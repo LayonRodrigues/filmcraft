@@ -612,6 +612,7 @@ pub(crate) fn empty_sequence(settings: SequenceSettings) -> Sequence {
         multicam: None,
         merged: None,
         split: Default::default(),
+        main_track_mode: false,
     }
 }
 

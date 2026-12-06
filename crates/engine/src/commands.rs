@@ -658,6 +658,7 @@ fn move_clips(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect())
     };
+    let mut chained = false;
     let copied = if copy {
         let label = if ins { "Copy (Insert)" } else { "Copy" };
         s.edit_sequence(label, |q, ctx, st| {
@@ -668,8 +669,16 @@ fn move_clips(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(ids)
         })?
     } else {
-        s.edit_sequence(if ins { "Move (Insert)" } else { "Move" }, |q, ctx, _| {
+        chained = s.edit_sequence(if ins { "Move (Insert)" } else { "Move" }, |q, ctx, st| {
             let destinations = prepare(q, ctx)?;
+            let clips: Vec<ClipId> = destinations.iter().map(|d| d.0).collect();
+            let tracks: Vec<TrackId> = destinations.iter().map(|d| d.1).collect();
+            // main track mode: V1 closes up and makes room, and the captions follow the clips
+            // they sit on, so they are not moved a second time
+            if edit::main_track::handles_landing(q, &clips, &tracks) {
+                edit::main_track::move_items(q, &destinations, st.ripple_sequence_markers, ctx)?;
+                return Ok(true);
+            }
             edit::move_items(q, &destinations, ins, ctx)?;
             // all or nothing: captions that cannot go as far as the clips would drift off their dialogue.
             // The ids are checked (they exist, are not locked) even when the clips do not change time.
@@ -681,7 +690,7 @@ fn move_clips(s: &mut Session, p: &Value) -> Result<Value> {
                     Err(e) => return Err(e.into()),
                 }
             }
-            Ok(())
+            Ok(false)
         })?;
         Vec::new()
     };
@@ -694,7 +703,8 @@ fn move_clips(s: &mut Session, p: &Value) -> Result<Value> {
     let mut overwritten = Vec::new();
     for &(c, track, start, end, item) in before.iter().filter(|b| !moved(b.0)) {
         let kept = after.iter().find(|a| a.0 == c);
-        if ins || kept.is_some_and(|k| (k.2, k.3) == (start, end)) {
+        // main track mode shifts clips and never covers one
+        if ins || chained || kept.is_some_and(|k| (k.2, k.3) == (start, end)) {
             continue; // untouched (an insert only shifts clips, it never covers one)
         }
         let pieces: Vec<_> =
@@ -707,7 +717,7 @@ fn move_clips(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut result = json!({"moved": moves.iter().map(|m| m.0.0).collect::<Vec<_>>(), "overwritten": overwritten});
     // only the captions that moved
-    if caption_delta != Tick::ZERO {
+    if caption_delta != Tick::ZERO && !chained {
         result["captions"] = json!(caption_ids.iter().map(|c| c.0).collect::<Vec<_>>());
     }
     Ok(result)
@@ -949,6 +959,8 @@ pub fn trim_delta_linked(s: &Session, clip: ClipId, edge: Edge, mode: TrimMode, 
     let mut next = s.project.next_id;
     let ctx = edit::EditCtx { next_id: &mut next, media_duration: &durations, media_start: &starts, min_duration: q.settings.frame_rate.frame_duration() };
     let clips = if linked { with_links(s, &[clip]) } else { vec![clip] };
+    // main track mode: a V1 edge pushes its neighbour instead of stopping at it
+    let mode = if edit::main_track::handles(q, &clips) { TrimMode::Ripple } else { mode };
     clamp_trim_linked(q, &clips, edge, mode, delta, &ctx)
 }
 
@@ -1542,8 +1554,18 @@ pub(crate) fn place_item(s: &mut Session, placement: ItemPlacement<'_>) -> Resul
         let seq = p.sequence_mut(seq_id).ok_or(EngineError::NoSequence)?;
         let mut ctx = edit::EditCtx { next_id: &mut next, media_duration: &durations, media_start: &starts, min_duration: min };
         let span = placements.iter().map(|x| x.1.start).min().zip(placements.iter().map(|x| x.1.end()).max());
-        let ids = if insert { edit::insert(seq, placements, &mut ctx)? } else { edit::overwrite(seq, placements, &mut ctx)? };
+        let tracks: Vec<TrackId> = placements.iter().map(|x| x.0).collect();
+        let chained = edit::main_track::handles_landing(seq, &[], &tracks);
+        let ids = if chained {
+            // main track mode: in at the nearest cut, or right at `at` for an insert edit
+            edit::main_track::place_items(seq, placements, insert, st.ripple_sequence_markers, &mut ctx)?
+        } else if insert {
+            edit::insert(seq, placements, &mut ctx)?
+        } else {
+            edit::overwrite(seq, placements, &mut ctx)?
+        };
         if insert
+            && !chained
             && st.ripple_sequence_markers
             && let Some((a, b)) = span
         {
@@ -2217,8 +2239,13 @@ fn build() -> Vec<CommandSpec> {
                     None => s.state.selection.clone(),
                 };
                 let caps = if clips_and_captions_selected(s, p) { s.state.caption_selection.clone() } else { Default::default() };
-                s.edit_sequence("Clear", |q, _, st| {
-                    edit::delete_items(q, &sel);
+                s.edit_sequence("Clear", |q, ctx, st| {
+                    // main track mode: a clip on V1 takes its time with it
+                    if edit::main_track::handles(q, &sel) {
+                        edit::main_track::delete(q, &sel, st.ripple_sequence_markers, ctx)?;
+                    } else {
+                        edit::delete_items(q, &sel);
+                    }
                     st.selection.clear();
                     let live = deletable_captions(q, &caps);
                     if !live.is_empty() {
@@ -2253,11 +2280,15 @@ fn build() -> Vec<CommandSpec> {
                     None => s.state.selection.clone(),
                 };
                 let caps = if clips_and_captions_selected(s, p) { s.state.caption_selection.clone() } else { Default::default() };
-                s.edit_sequence("Ripple Delete", |q, _, st| {
-                    let spans = edit::ripple_delete_items(q, &sel)?;
-                    if st.ripple_sequence_markers {
-                        for r in spans.iter().rev() {
-                            crate::sequence_tools::ripple_markers(&mut q.markers, r.end(), -r.duration);
+                s.edit_sequence("Ripple Delete", |q, ctx, st| {
+                    if edit::main_track::handles(q, &sel) {
+                        edit::main_track::delete(q, &sel, st.ripple_sequence_markers, ctx)?;
+                    } else {
+                        let spans = edit::ripple_delete_items(q, &sel)?;
+                        if st.ripple_sequence_markers {
+                            for r in spans.iter().rev() {
+                                crate::sequence_tools::ripple_markers(&mut q.markers, r.end(), -r.duration);
+                            }
                         }
                     }
                     st.selection.clear();
@@ -2865,6 +2896,25 @@ fn build() -> Vec<CommandSpec> {
             s.state.snapping = bool_p(p, "on").unwrap_or(!s.state.snapping);
             Ok(json!({"snapping": s.state.snapping}))
         }),
+        cmd!(
+            "sequence.mainTrackMode",
+            "Main Track Mode",
+            ["Sequence"],
+            None,
+            r#"{"on":bool?} (V1 closes up around every edit; clips on other tracks follow the V1 clip under them)"#,
+            has_seq,
+            |s, p| {
+                let now = s.active_sequence().is_some_and(|q| q.main_track_mode);
+                let on = bool_p(p, "on").unwrap_or(!now);
+                if on != now {
+                    s.edit_sequence(if on { "Main Track Mode On" } else { "Main Track Mode Off" }, |q, _, _| {
+                        q.main_track_mode = on;
+                        Ok(())
+                    })?;
+                }
+                Ok(json!({"mainTrackMode": on}))
+            }
+        ),
         cmd!("sequence.linkedSelection", "Linked Selection", ["Sequence"], None, r#"{"on":bool?}"#, always, |s, p| {
             s.state.linked_selection = bool_p(p, "on").unwrap_or(!s.state.linked_selection);
             Ok(json!({"linkedSelection": s.state.linked_selection}))
@@ -3484,6 +3534,13 @@ fn build() -> Vec<CommandSpec> {
                 let applied = s.edit_sequence(if mode == TrimMode::Ripple { "Ripple Trim" } else { "Trim" }, |q, ctx, st| {
                     if q.find_item(c).is_some_and(|(t, _)| q.track(t).is_some_and(|tr| tr.locked)) {
                         return Err(edit::EditError::Locked.into());
+                    }
+                    // main track mode: a V1 clip's edge always pushes or pulls the rest of the chain
+                    if edit::main_track::handles(q, &clips) {
+                        let mut group = vec![c];
+                        group.extend(clips.iter().copied().filter(|o| *o != c));
+                        group.retain(|id| q.find_item(*id).is_some_and(|(t, _)| q.track(t).is_some_and(|tr| !tr.locked)));
+                        return Ok(edit::main_track::trim(q, &group, edge, d, st.ripple_sequence_markers, ctx)?);
                     }
                     let before = q.find_item(c).map(|(_, i)| i.range());
                     // clamp across all linked partners, then apply the common delta
@@ -5122,7 +5179,10 @@ fn close_sequence_gaps(s: &mut Session) -> Result<Value> {
 
 /// `sequence.closeGap`: ripple the gap on `track` at `t` closed (one undo step, "Ripple Delete").
 fn close_gap(s: &mut Session, tr: TrackId, t: Tick) -> Result<()> {
-    s.edit_sequence("Ripple Delete", |q, _, st| {
+    s.edit_sequence("Ripple Delete", |q, ctx, st| {
+        if q.main_track_mode && edit::main_track::main_track(q) == Some(tr) {
+            return Ok(edit::main_track::close_gap(q, t, st.ripple_sequence_markers, ctx)?);
+        }
         let before: Vec<(ClipId, Tick)> = q.track(tr).map(|x| x.items.iter().map(|i| (i.id, i.start)).collect()).unwrap_or_default();
         edit::close_gap(q, tr, t)?;
         if st.ripple_sequence_markers {

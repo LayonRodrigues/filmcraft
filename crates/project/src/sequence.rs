@@ -176,6 +176,10 @@ pub struct Sequence {
     /// Split In/Out points (Markers ▸ Mark Split): per-channel overrides of `mark_in`/`mark_out`.
     #[serde(default, skip_serializing_if = "SplitMarks::is_empty")]
     pub split: SplitMarks,
+    /// Main track mode (Sequence ▸ Main Track Mode): V1 closes up around every edit and the
+    /// clips on other tracks follow the V1 clip under them (`filmcraft_edit::main_track`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub main_track_mode: bool,
 }
 
 /// Split edit points: separate video and audio In/Out points (Markers ▸ Mark Split). `None` means

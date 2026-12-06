@@ -1173,6 +1173,7 @@ fn engine_toggle(session: &filmcraft_engine::Session, id: &str) -> Option<bool> 
     Some(match id {
         "sequence.snap" => st.snapping,
         "sequence.linkedSelection" => st.linked_selection,
+        "sequence.mainTrackMode" => session.active_sequence().is_some_and(|q| q.main_track_mode),
         "sequence.selectionFollowsPlayhead" => st.selection_follows_playhead,
         "sequence.showThroughEdits" => st.show_through_edits,
         "markers.rippleSequenceMarkers" => st.ripple_sequence_markers,
